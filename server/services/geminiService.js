@@ -1,19 +1,26 @@
+
 const { GoogleGenAI } = require("@google/genai");
 
 const apiKey = process.env.GEMINI_API_KEY;
 
 if (!apiKey) {
   console.warn(
-    "WARNING: GEMINI_API_KEY is not configured in server environment variables."
+    "WARNING: GEMINI_API_KEY is not configured."
   );
 }
 
+// Initialize Gemini client
 const ai = new GoogleGenAI({
   apiKey,
+  httpOptions: {
+    timeout: 120000,
+  },
 });
 
+// Primary model
 const GEMINI_MODEL = "gemini-3.8-flash";
 
+// Fallback models
 const GEMINI_FALLBACK_MODELS = [
   "gemini-3.7-flash",
   "gemini-3.6-flash",
@@ -21,13 +28,101 @@ const GEMINI_FALLBACK_MODELS = [
   "gemini-3.5-flash-lite",
 ];
 
+// Retry delay
+const sleep = (ms) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
- * ---------------------------------------------------------
- * Generate normal text response using Gemini
- * ---------------------------------------------------------
+ * Check whether an error is temporary.
+ */
+const isRetryableError = (error) => {
+  const errorCode =
+    error?.cause?.code ||
+    error?.code ||
+    "";
+
+  const status =
+    error?.status ||
+    error?.statusCode;
+
+  const message =
+    error?.message?.toLowerCase() || "";
+
+  const retryableCodes = [
+    "UND_ERR_HEADERS_TIMEOUT",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_BODY_TIMEOUT",
+    "ETIMEDOUT",
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "EAI_AGAIN",
+    "ENETUNREACH",
+  ];
+
+  return (
+    retryableCodes.includes(errorCode) ||
+    [408, 429, 500, 502, 503, 504].includes(status) ||
+    message.includes("fetch failed") ||
+    message.includes("timeout") ||
+    message.includes("temporarily unavailable")
+  );
+};
+
+/**
+ * Generate content with retry handling.
+ * Two attempts per model.
+ */
+const generateWithRetry = async (request) => {
+  const maxAttempts = 2;
+  let lastError;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await ai.models.generateContent(request);
+    } catch (error) {
+      lastError = error;
+
+      console.error(
+        `Gemini request attempt ${attempt}/${maxAttempts} failed:`,
+        error?.cause?.code || error?.message
+      );
+
+      if (!isRetryableError(error)) {
+        throw error;
+      }
+
+      if (attempt < maxAttempts) {
+        const delay = 1500 * attempt;
+
+        console.log(
+          `Retrying Gemini request in ${delay}ms...`
+        );
+
+        await sleep(delay);
+      }
+    }
+  }
+
+  throw lastError;
+};
+
+/**
+ * Get unique model list.
+ */
+const getModelsToTry = (customModel) => {
+  return [
+    ...new Set([
+      customModel || GEMINI_MODEL,
+      ...GEMINI_FALLBACK_MODELS,
+    ]),
+  ];
+};
+
+/**
+ * Generate normal text response.
  */
 const generateText = async (prompt, options = {}) => {
-  if (!process.env.GEMINI_API_KEY) {
+  if (!apiKey) {
     throw new Error(
       "GEMINI_API_KEY is not configured."
     );
@@ -39,45 +134,30 @@ const generateText = async (prompt, options = {}) => {
     );
   }
 
-  /*
-   * Create model list.
-   *
-   * If a custom model is supplied, try it first.
-   * Set removes duplicate models.
-   */
-  const modelsToTry = [
-    options.model || GEMINI_MODEL,
-    ...GEMINI_FALLBACK_MODELS,
-  ];
+  const modelsToTry = getModelsToTry(options.model);
+  let lastError;
 
-  const uniqueModels = [
-    ...new Set(modelsToTry),
-  ];
-
-  let lastError = null;
-
-  for (const model of uniqueModels) {
+  for (const model of modelsToTry) {
     try {
-      console.log(
-        `Trying Gemini model: ${model}`
-      );
+      console.log(`Trying Gemini model: ${model}`);
 
-      const response =
-        await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            temperature:
-              options.temperature ?? 0.3,
+      const response = await generateWithRetry({
+        model,
+        contents: prompt,
+        config: {
+          temperature: options.temperature ?? 0.3,
+          maxOutputTokens: options.maxOutputTokens ?? 1000,
+          systemInstruction:
+            options.systemInstruction ||
+            "You are an AI assistant for ShopSphere, an e-commerce platform.",
+        },
+      });
 
-            maxOutputTokens:
-              options.maxOutputTokens ?? 1000,
-
-            systemInstruction:
-              options.systemInstruction ||
-              "You are an AI assistant for ShopSphere, an e-commerce platform.",
-          },
-        });
+      if (!response.text) {
+        throw new Error(
+          "Gemini returned an empty response."
+        );
+      }
 
       console.log(
         `Gemini request successful using: ${model}`
@@ -89,48 +169,30 @@ const generateText = async (prompt, options = {}) => {
 
       console.error(
         `Gemini model ${model} failed:`,
-        error?.message || error
+        error?.cause?.code || error?.message
       );
 
-      /*
-       * Only move to the next model for temporary
-       * service availability problems.
-       */
-      if (error?.status !== 503) {
-        throw error;
+      // Continue to the next model only for temporary errors.
+      if (
+        isRetryableError(error) ||
+        error?.status === 503
+      ) {
+        console.log(
+          `Trying fallback model after ${model}...`
+        );
+        continue;
       }
 
-      console.log(
-        `Model ${model} is temporarily unavailable. Trying next model...`
-      );
+      throw error;
     }
   }
 
-  throw new Error(
-    lastError?.message ||
-      "All Gemini models are temporarily unavailable. Please try again later."
-  );
+  throw lastError ||
+    new Error("All Gemini models failed.");
 };
 
 /**
- * ---------------------------------------------------------
- * Clean Gemini JSON response
- * ---------------------------------------------------------
- *
- * Gemini normally returns valid JSON when
- * responseMimeType is application/json.
- *
- * However, sometimes a model may return:
- *
- * ```json
- * {
- *   ...
- * }
- * ```
- *
- * or additional text around the JSON.
- *
- * This helper cleans those cases before JSON.parse().
+ * Clean Gemini JSON response.
  */
 const cleanGeminiJSON = (text) => {
   if (!text || typeof text !== "string") {
@@ -141,29 +203,14 @@ const cleanGeminiJSON = (text) => {
 
   let cleanedText = text.trim();
 
-  /*
-   * Remove markdown code fences.
-   *
-   * Example:
-   * ```json
-   * {...}
-   * ```
-   */
   cleanedText = cleanedText
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
 
-  /*
-   * If Gemini added text before/after the JSON,
-   * extract the JSON object.
-   */
-  const firstBrace =
-    cleanedText.indexOf("{");
-
-  const lastBrace =
-    cleanedText.lastIndexOf("}");
+  const firstBrace = cleanedText.indexOf("{");
+  const lastBrace = cleanedText.lastIndexOf("}");
 
   if (
     firstBrace !== -1 &&
@@ -180,16 +227,14 @@ const cleanGeminiJSON = (text) => {
 };
 
 /**
- * ---------------------------------------------------------
- * Generate structured JSON response using Gemini
- * ---------------------------------------------------------
+ * Generate structured JSON response.
  */
 const generateJSON = async (
   prompt,
   schema,
   options = {}
 ) => {
-  if (!process.env.GEMINI_API_KEY) {
+  if (!apiKey) {
     throw new Error(
       "GEMINI_API_KEY is not configured."
     );
@@ -207,70 +252,28 @@ const generateJSON = async (
     );
   }
 
-  /*
-   * Try primary model first, followed by fallback models.
-   */
-  const modelsToTry = [
-    options.model || GEMINI_MODEL,
-    ...GEMINI_FALLBACK_MODELS,
-  ];
+  const modelsToTry = getModelsToTry(options.model);
+  let lastError;
 
-  const uniqueModels = [
-    ...new Set(modelsToTry),
-  ];
-
-  let lastError = null;
-
-  for (const model of uniqueModels) {
+  for (const model of modelsToTry) {
     try {
       console.log(
         `Trying Gemini JSON model: ${model}`
       );
 
-      const response =
-        await ai.models.generateContent({
-          model,
-          contents: prompt,
-
-          config: {
-            temperature:
-              options.temperature ?? 0.1,
-
-            /*
-             * Comparison responses contain:
-             *
-             * summary
-             * keyDifferences
-             * similarities
-             * importantSpecifications
-             * useCases
-             *
-             * Give Gemini enough output space.
-             */
-            maxOutputTokens:
-              options.maxOutputTokens ?? 3000,
-
-            /*
-             * Tell Gemini that the response
-             * must be JSON.
-             */
-            responseMimeType:
-              "application/json",
-
-            /*
-             * Gemini structured output schema.
-             */
-            responseSchema: schema,
-
-            systemInstruction:
-              options.systemInstruction ||
-              "You are an AI assistant for ShopSphere. Return only valid JSON. Do not use markdown code fences. Do not add explanations outside the JSON.",
-          },
-        });
-
-      console.log(
-        `Gemini JSON request successful using: ${model}`
-      );
+      const response = await generateWithRetry({
+        model,
+        contents: prompt,
+        config: {
+          temperature: options.temperature ?? 0.1,
+          maxOutputTokens: options.maxOutputTokens ?? 3000,
+          responseMimeType: "application/json",
+          responseSchema: schema,
+          systemInstruction:
+            options.systemInstruction ||
+            "You are an AI assistant for ShopSphere. Return only valid JSON. Do not use markdown code fences or add explanations outside the JSON.",
+        },
+      });
 
       const rawText = response.text;
 
@@ -280,30 +283,10 @@ const generateJSON = async (
         );
       }
 
-      console.log(
-        "Gemini JSON raw response:"
-      );
+      const cleanedText = cleanGeminiJSON(rawText);
 
-      console.log(rawText);
-
-      /*
-       * Clean the response before parsing.
-       */
-      const cleanedText =
-        cleanGeminiJSON(rawText);
-
-      console.log(
-        "Gemini JSON cleaned response:"
-      );
-
-      console.log(cleanedText);
-
-      /*
-       * Convert string to JavaScript object.
-       */
       try {
-        const parsedJSON =
-          JSON.parse(cleanedText);
+        const parsedJSON = JSON.parse(cleanedText);
 
         console.log(
           `Gemini JSON parsed successfully using: ${model}`
@@ -311,31 +294,11 @@ const generateJSON = async (
 
         return parsedJSON;
       } catch (parseError) {
-        console.error(
-          "Gemini JSON Parse Error:",
-          parseError
-        );
-
-        console.error(
-          "Gemini Raw Response:",
-          rawText
-        );
-
-        console.error(
-          "Gemini Cleaned Response:",
-          cleanedText
-        );
-
-        /*
-         * Throw a special error so the next
-         * Gemini model can be tried.
-         */
         const jsonError = new Error(
           "Gemini returned invalid JSON."
         );
 
         jsonError.isGeminiJSONError = true;
-
         throw jsonError;
       }
     } catch (error) {
@@ -343,57 +306,41 @@ const generateJSON = async (
 
       console.error(
         `Gemini JSON model ${model} failed:`,
-        error?.message || error
+        error?.cause?.code || error?.message
       );
 
-      /*
-       * Try another model when:
-       *
-       * 1. Gemini service is temporarily unavailable
-       * 2. Gemini returned invalid JSON
-       */
+      // Try another model for temporary errors or invalid JSON.
       if (
+        isRetryableError(error) ||
         error?.status === 503 ||
         error?.isGeminiJSONError === true
       ) {
         console.log(
-          `Trying next Gemini JSON model after failure: ${model}`
+          `Trying next Gemini JSON model after ${model}...`
         );
 
         continue;
       }
 
-      /*
-       * For other errors such as invalid API key,
-       * invalid request, schema error, etc.,
-       * don't hide the actual error.
-       */
       throw error;
     }
   }
 
-  /*
-   * All models failed.
-   */
-  throw new Error(
-    lastError?.message ||
-      "All Gemini models failed to generate a valid JSON response."
-  );
+  throw lastError ||
+    new Error(
+      "All Gemini models failed to generate valid JSON."
+    );
 };
 
 /**
- * ---------------------------------------------------------
- * Get primary Gemini model
- * ---------------------------------------------------------
+ * Get primary Gemini model.
  */
 const getGeminiModel = () => {
   return GEMINI_MODEL;
 };
 
 /**
- * ---------------------------------------------------------
- * Export services
- * ---------------------------------------------------------
+ * Export services.
  */
 module.exports = {
   generateText,
