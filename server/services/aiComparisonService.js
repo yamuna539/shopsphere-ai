@@ -1,541 +1,298 @@
+
 const mongoose = require("mongoose");
-
 const Product = require("../models/Product");
-
-const { generateJSON } = require("./geminiService");
 
 const MIN_PRODUCTS = 2;
 const MAX_PRODUCTS = 4;
 
+/**
+ * Convert MongoDB Map or object into a normal object.
+ */
+const normalizeSpecifications = (specifications) => {
+  if (!specifications) return {};
 
-// ======================================================
-// SANITIZE PRODUCT FOR GEMINI
-// ======================================================
+  if (specifications instanceof Map) {
+    return Object.fromEntries(specifications);
+  }
 
-const sanitizeProductForAI = (product) => ({
+  return { ...specifications };
+};
+
+/**
+ * Convert product information into comparable values.
+ */
+const getProductDetails = (product) => ({
   id: product._id.toString(),
-
   name: product.name,
-
-  description: product.description,
-
   price: product.price,
-
   originalPrice: product.originalPrice,
-
-  category: product.category?.name || null,
-
-  brand: product.brand || null,
-
-  features: product.features || [],
-
-  specifications:
-    product.specifications || {},
-
+  category: product.category?.name || "Not specified",
+  brand: product.brand || "Not specified",
   rating: product.rating || 0,
-
-  numReviews:
-    product.numReviews || 0,
-
+  numReviews: product.numReviews || 0,
   stock: product.stock,
+  features: product.features || [],
+  specifications: normalizeSpecifications(
+    product.specifications
+  )
 });
 
-
-// ======================================================
-// COMPARE PRODUCTS WITH AI
-// ======================================================
-
-const compareProductsWithAI = async (
-  productIds
-) => {
-
-  // ----------------------------------------------------
-  // 1. Validate Array
-  // ----------------------------------------------------
-
+/**
+ * Create product comparison points.
+ */
+const compareProductsWithAI = async (productIds) => {
+  // 1. Validate product IDs.
   if (!Array.isArray(productIds)) {
-
     const error = new Error(
       "productIds must be an array."
     );
-
     error.statusCode = 400;
-
     throw error;
   }
-
-
-  // ----------------------------------------------------
-  // 2. Minimum / Maximum Products
-  // ----------------------------------------------------
 
   if (
     productIds.length < MIN_PRODUCTS ||
     productIds.length > MAX_PRODUCTS
   ) {
-
     const error = new Error(
       `Please select between ${MIN_PRODUCTS} and ${MAX_PRODUCTS} products.`
     );
-
     error.statusCode = 400;
-
     throw error;
   }
 
+  // 2. Remove duplicates.
+  const uniqueProductIds = [...new Set(productIds)];
 
-  // ----------------------------------------------------
-  // 3. Check Duplicate IDs
-  // ----------------------------------------------------
-
-  const uniqueProductIds = [
-    ...new Set(productIds),
-  ];
-
-  if (
-    uniqueProductIds.length !==
-    productIds.length
-  ) {
-
+  if (uniqueProductIds.length !== productIds.length) {
     const error = new Error(
       "Duplicate products are not allowed."
     );
-
     error.statusCode = 400;
-
     throw error;
   }
 
-
-  // ----------------------------------------------------
-  // 4. Validate MongoDB ObjectIds
-  // ----------------------------------------------------
-
-  const invalidIds =
-    uniqueProductIds.filter(
-      (id) =>
-        !mongoose.Types.ObjectId.isValid(id)
-    );
+  // 3. Validate MongoDB IDs.
+  const invalidIds = uniqueProductIds.filter(
+    (id) => !mongoose.Types.ObjectId.isValid(id)
+  );
 
   if (invalidIds.length) {
-
     const error = new Error(
       "One or more product IDs are invalid."
     );
-
     error.statusCode = 400;
-
     throw error;
   }
 
-
-  // ----------------------------------------------------
-  // 5. Get Products From MongoDB
-  // ----------------------------------------------------
-
+  // 4. Fetch selected products.
   const products = await Product.find({
-    _id: {
-      $in: uniqueProductIds,
-    },
+    _id: { $in: uniqueProductIds }
   })
-    .populate(
-      "category",
-      "name slug"
-    )
+    .populate("category", "name slug")
     .select(
       "_id name description price originalPrice category brand images stock specifications features rating numReviews"
     )
     .lean();
 
-
-  // ----------------------------------------------------
-  // 6. Check Missing Products
-  // ----------------------------------------------------
-
-  if (
-    products.length !==
-    uniqueProductIds.length
-  ) {
-
-    const foundIds = new Set(
-      products.map((product) =>
-        product._id.toString()
-      )
-    );
-
-    const missingIds =
-      uniqueProductIds.filter(
-        (id) => !foundIds.has(id)
-      );
-
+  // 5. Check missing products.
+  if (products.length !== uniqueProductIds.length) {
     const error = new Error(
-      `Product(s) not found: ${missingIds.join(
-        ", "
-      )}`
+      "One or more selected products were not found."
     );
-
     error.statusCode = 404;
-
     throw error;
   }
 
-
-  // ----------------------------------------------------
-  // 7. Preserve User Selection Order
-  // ----------------------------------------------------
-
+  // 6. Preserve customer selection order.
   const productMap = new Map(
     products.map((product) => [
       product._id.toString(),
-      product,
+      product
     ])
   );
 
+  const orderedProducts = uniqueProductIds.map(
+    (id) => productMap.get(id)
+  );
 
-  const orderedProducts =
-    uniqueProductIds.map((id) =>
-      productMap.get(id)
+  const details = orderedProducts.map(getProductDetails);
+
+  // 7. Compare prices.
+  const prices = details.map((p) => p.price);
+
+  const lowestPrice = Math.min(...prices);
+  const highestPrice = Math.max(...prices);
+
+  const keyDifferences = [];
+
+  if (lowestPrice !== highestPrice) {
+    keyDifferences.push(
+      `Price ranges from ₹${lowestPrice} to ₹${highestPrice}. The difference is ₹${highestPrice - lowestPrice}.`
     );
-
-
-  // ----------------------------------------------------
-  // 8. Prepare Products For Gemini
-  // ----------------------------------------------------
-
-  const aiProducts =
-    orderedProducts.map(
-      sanitizeProductForAI
+  } else {
+    keyDifferences.push(
+      `All selected products have the same price of ₹${lowestPrice}.`
     );
+  }
 
+  // 8. Compare brands.
+  const brands = [...new Set(
+    details.map((p) => p.brand)
+  )];
 
-  // ----------------------------------------------------
-  // 9. Gemini Prompt
-  // ----------------------------------------------------
+  if (brands.length > 1) {
+    keyDifferences.push(
+      `Brand differences: ${details.map(
+        (p) => `${p.name}: ${p.brand}`
+      ).join("; ")}.`
+    );
+  }
 
-  const prompt = `
-You are the ShopSphere AI Product Comparison Assistant.
+  // 9. Compare ratings.
+  const ratings = details.map((p) => p.rating);
 
-The customer wants to compare these products:
+  if (new Set(ratings).size > 1) {
+    keyDifferences.push(
+      `Ratings: ${details.map(
+        (p) => `${p.name}: ${p.rating}/5`
+      ).join("; ")}.`
+    );
+  }
 
-${JSON.stringify(
-  aiProducts,
-  null,
-  2
-)}
+  // 10. Compare specifications.
+  const allSpecKeys = [
+    ...new Set(
+      details.flatMap((p) =>
+        Object.keys(p.specifications)
+      )
+    )
+  ];
 
-Your job is to explain the comparison using ONLY the supplied product information.
+  const importantSpecifications = details.map(
+    (product) => {
+      const points = [];
 
-Analyze:
+      for (const key of allSpecKeys) {
+        const value = product.specifications[key];
 
-- Key differences
-- Similarities
-- Important specifications
-- Features
-- Price differences
-- Ratings and review counts
-- Suitable use cases
+        if (value !== undefined && value !== "") {
+          points.push(`${key}: ${value}`);
+        }
+      }
 
-STRICT RULES:
+      points.push(`Price: ₹${product.price}`);
+      points.push(`Brand: ${product.brand}`);
+      points.push(`Rating: ${product.rating}/5`);
+      points.push(`Stock: ${product.stock}`);
 
-1. Use ONLY the supplied products.
-2. Never invent products.
-3. Never invent product IDs.
-4. Never invent prices.
-5. Never invent specifications.
-6. Never invent features.
-7. Never invent ratings.
-8. Never invent stock information.
-9. Do not recommend a universal "winner".
-10. Do not rank products as first, second, third, etc.
-11. Do not claim that one product is universally better.
-12. Explain which product characteristics may matter for different use cases.
-13. Keep the explanation concise and useful.
-14. Use the exact product IDs supplied.
-15. If information is missing, say that it is not provided.
-
-Return valid JSON according to the provided schema.
-`;
-
-
-  // ----------------------------------------------------
-  // 10. JSON Schema
-  // ----------------------------------------------------
-
-  const schema = {
-
-    type: "object",
-
-    properties: {
-
-      summary: {
-        type: "string",
-
-        description:
-          "A concise neutral overview of the main similarities and differences.",
-      },
-
-
-      keyDifferences: {
-
-        type: "array",
-
-        items: {
-          type: "string",
-        },
-
-        description:
-          "Important differences based only on supplied product information.",
-      },
-
-
-      similarities: {
-
-        type: "array",
-
-        items: {
-          type: "string",
-        },
-
-        description:
-          "Important similarities based only on supplied product information.",
-      },
-
-
-      importantSpecifications: {
-
-        type: "array",
-
-        items: {
-
-          type: "object",
-
-          properties: {
-
-            productId: {
-              type: "string",
-            },
-
-            points: {
-
-              type: "array",
-
-              items: {
-                type: "string",
-              },
-
-            },
-          },
-
-          required: [
-            "productId",
-            "points",
-          ],
-        },
-      },
-
-
-      useCases: {
-
-        type: "array",
-
-        items: {
-
-          type: "object",
-
-          properties: {
-
-            productId: {
-              type: "string",
-            },
-
-            useCase: {
-              type: "string",
-            },
-
-            explanation: {
-              type: "string",
-            },
-          },
-
-          required: [
-            "productId",
-            "useCase",
-            "explanation",
-          ],
-        },
-      },
-    },
-
-
-    required: [
-      "summary",
-      "keyDifferences",
-      "similarities",
-      "importantSpecifications",
-      "useCases",
-    ],
-  };
-
-
-  // ----------------------------------------------------
-  // 11. Call Gemini
-  // ----------------------------------------------------
-
-  const aiResponse =
-  await generateJSON(
-    prompt,
-    schema,
-    {
-      temperature: 0.1,
-      maxOutputTokens: 3000,
+      return {
+        productId: product.id,
+        points
+      };
     }
   );
 
-
-  // ----------------------------------------------------
-  // 12. Validate Product IDs Returned By Gemini
-  // ----------------------------------------------------
-
-  const validProductIds = new Set(
-    orderedProducts.map(
-      (product) =>
-        product._id.toString()
+  // 11. Compare features.
+  const featureSets = details.map(
+    (p) => new Set(
+      p.features.map((f) => String(f).toLowerCase())
     )
   );
 
-
-  // ----------------------------------------------------
-  // 13. Validate Important Specifications
-  // ----------------------------------------------------
-
-  const validatedImportantSpecifications =
-    (
-      aiResponse.importantSpecifications ||
-      []
-    )
-      .filter((item) =>
-        validProductIds.has(
-          item.productId
-        )
+  const commonFeatures = details.length
+    ? [...featureSets[0]].filter((feature) =>
+        featureSets.every((set) => set.has(feature))
       )
-      .map((item) => ({
-        productId:
-          item.productId,
+    : [];
 
-        points:
-          Array.isArray(item.points)
-            ? item.points
-            : [],
-      }));
+  const similarities = [];
 
+  const categories = [...new Set(
+    details.map((p) => p.category)
+  )];
 
-  // ----------------------------------------------------
-  // 14. Validate Use Cases
-  // ----------------------------------------------------
+  if (categories.length === 1) {
+    similarities.push(
+      `All selected products belong to the ${categories[0]} category.`
+    );
+  }
 
-  const validatedUseCases =
-    (
-      aiResponse.useCases || []
-    )
-      .filter((item) =>
-        validProductIds.has(
-          item.productId
-        )
+  if (commonFeatures.length) {
+    similarities.push(
+      `Common features: ${commonFeatures.join(", ")}.`
+    );
+  }
+
+  if (details.every((p) => p.brand === details[0].brand)) {
+    similarities.push(
+      `All products are from ${details[0].brand}.`
+    );
+  }
+
+  if (similarities.length === 0) {
+    similarities.push(
+      "The selected products have different specifications or features. Refer to the individual product details below."
+    );
+  }
+
+  // 12. Build use-case information from actual product data.
+  const useCases = details.map((product) => {
+    const availableDetails = [
+      ...product.features,
+      ...Object.entries(product.specifications).map(
+        ([key, value]) => `${key}: ${value}`
       )
-      .map((item) => ({
-        productId:
-          item.productId,
+    ];
 
-        useCase:
-          item.useCase,
+    return {
+      productId: product.id,
+      useCase: "Listed product features",
+      explanation:
+        availableDetails.length
+          ? availableDetails.join("; ")
+          : product.category !== "Not specified"
+            ? `This product belongs to the ${product.category} category.`
+            : "Additional product features are not available."
+    };
+  });
 
-        explanation:
-          item.explanation,
-      }));
+  // 13. Build summary.
+  const summary =
+    `You selected ${details.length} products for comparison. ` +
+    `Their prices range from ₹${lowestPrice} to ₹${highestPrice}. ` +
+    `Review the specifications, features and ratings below to decide which product meets your requirements.`;
 
-
-  // ----------------------------------------------------
-  // 15. Return Final Response
-  // ----------------------------------------------------
-
+  // 14. Return existing frontend response structure.
   return {
-
-    products:
-      orderedProducts.map(
-        (product) => ({
-          _id: product._id,
-
-          name: product.name,
-
-          description:
-            product.description,
-
-          price: product.price,
-
-          originalPrice:
-            product.originalPrice,
-
-          images:
-            product.images,
-
-          brand:
-            product.brand,
-
-          stock:
-            product.stock,
-
-          rating:
-            product.rating,
-
-          numReviews:
-            product.numReviews,
-
-          category:
-            product.category,
-
-          features:
-            product.features,
-
-          specifications:
-            product.specifications,
-        })
-      ),
-
+    products: orderedProducts.map((product) => ({
+      _id: product._id,
+      name: product.name,
+      description: product.description,
+      price: product.price,
+      originalPrice: product.originalPrice,
+      images: product.images,
+      brand: product.brand,
+      stock: product.stock,
+      rating: product.rating,
+      numReviews: product.numReviews,
+      category: product.category,
+      features: product.features,
+      specifications: normalizeSpecifications(
+        product.specifications
+      )
+    })),
 
     comparison: {
-
-      summary:
-        aiResponse.summary ||
-        "Here is a comparison based on the available product information.",
-
-
-      keyDifferences:
-        Array.isArray(
-          aiResponse.keyDifferences
-        )
-          ? aiResponse.keyDifferences
-          : [],
-
-
-      similarities:
-        Array.isArray(
-          aiResponse.similarities
-        )
-          ? aiResponse.similarities
-          : [],
-
-
-      importantSpecifications:
-        validatedImportantSpecifications,
-
-
-      useCases:
-        validatedUseCases,
-    },
+      summary,
+      keyDifferences,
+      similarities,
+      importantSpecifications,
+      useCases
+    }
   };
 };
 
-
 module.exports = {
-  compareProductsWithAI,
+  compareProductsWithAI
 };
